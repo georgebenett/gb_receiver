@@ -32,6 +32,9 @@ static esp_err_t send_command(uint8_t status, uint8_t cmd, const uint8_t *data, 
 static bool is_valid_bms_response(const uint8_t *data, size_t len) {
     if (data == NULL || len < 6) return false;
     if (data[0] != START_BYTE || data[len - 1] != STOP_BYTE) return false;
+    // A request (DD A5 ...) is our own frame read back: TX is reaching RX.
+    // It is a well-formed frame, so without this it passes for a BMS.
+    if (data[1] == 0xA5) return false;
     uint8_t data_len = data[3];
     if (len < (size_t)(4 + data_len + 3)) return false;  // status, cmd, len, payload, chk_hi, chk_lo, stop
     uint16_t expected = bms_checksum(&data[2], (size_t)data_len + 2);
@@ -70,6 +73,11 @@ esp_err_t bms_uart_init(void) {
     };
 
     ESP_ERROR_CHECK(uart_param_config(BMS_UART_PORT, &uart_config));
+    // A software restart (an update, a crash) keeps the GPIO routing: the pin
+    // that was TX before it would still send our requests, onto the RX pin if
+    // the order changed. Start both pins from their defaults.
+    gpio_reset_pin(BMS_UART_PIN_A);
+    gpio_reset_pin(BMS_UART_PIN_B);
     ESP_ERROR_CHECK(uart_set_pin(BMS_UART_PORT, BMS_UART_PIN_A, BMS_UART_PIN_B, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
     ESP_ERROR_CHECK(uart_driver_install(BMS_UART_PORT, BMS_BUF_SIZE * 2, 0, 0, NULL, 0));
 
