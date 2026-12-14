@@ -497,6 +497,12 @@ CONFIG_PARTITION_TABLE_MD5=y
 # end of Partition Table
 
 #
+# GB Receiver
+#
+CONFIG_GB_BLE_PASSKEY=483265
+# end of GB Receiver
+
+#
 # Compiler options
 #
 CONFIG_COMPILER_OPTIMIZATION_DEBUG=y
