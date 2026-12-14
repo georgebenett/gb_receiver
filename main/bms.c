@@ -39,9 +39,19 @@ static bool is_valid_bms_response(const uint8_t *data, size_t len) {
     return (expected == got);
 }
 
+/* TX/RX can be wired either way round: false is TX on PIN_A, RX on PIN_B. */
+static bool pins_swapped;
+
+static void set_pins(bool swapped) {
+    pins_swapped = swapped;
+    uart_set_pin(BMS_UART_PORT, swapped ? BMS_UART_PIN_B : BMS_UART_PIN_A,
+                 swapped ? BMS_UART_PIN_A : BMS_UART_PIN_B,
+                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+}
+
 /** Try one pin assignment: set pins, flush, send basic info, return true if valid response. */
-static bool try_pin_assignment(gpio_num_t tx_pin, gpio_num_t rx_pin, uint8_t *response, size_t *response_len) {
-    uart_set_pin(BMS_UART_PORT, tx_pin, rx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+static bool try_pin_assignment(bool swapped, uint8_t *response, size_t *response_len) {
+    set_pins(swapped);
     uart_flush(BMS_UART_PORT);
     vTaskDelay(pdMS_TO_TICKS(50));  // let line settle
     esp_err_t err = send_command(0xA5, 0x03, NULL, 0, response, response_len);
@@ -66,12 +76,13 @@ esp_err_t bms_uart_init(void) {
     uint8_t probe[BMS_RESPONSE_BUF];
     size_t probe_len = 0;
 
-    if (try_pin_assignment(BMS_UART_PIN_A, BMS_UART_PIN_B, probe, &probe_len)) {
+    if (try_pin_assignment(false, probe, &probe_len)) {
         ESP_LOGI(TAG, "BMS UART pins detected: TX=GPIO%d, RX=GPIO%d", BMS_UART_PIN_A, BMS_UART_PIN_B);
-    } else if (try_pin_assignment(BMS_UART_PIN_B, BMS_UART_PIN_A, probe, &probe_len)) {
+    } else if (try_pin_assignment(true, probe, &probe_len)) {
         ESP_LOGI(TAG, "BMS UART pins detected: TX=GPIO%d, RX=GPIO%d", BMS_UART_PIN_B, BMS_UART_PIN_A);
     } else {
-        ESP_LOGW(TAG, "BMS UART pin auto-detect: no valid response on either assignment (TX/RX may be swapped or BMS disconnected)");
+        // Asleep or still waking at power-on: the read task keeps trying both ways.
+        ESP_LOGW(TAG, "BMS UART pin auto-detect: no valid response on either assignment (BMS asleep or disconnected)");
     }
 
     ESP_ERROR_CHECK(xTaskCreate(bms_read_task, "bms_read_task", 8192, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
@@ -159,7 +170,7 @@ static void print_bms_values(uint8_t *data, size_t len) {
                 stored_bms_values.num_cells = (uint8_t)num_cells;
                 for (int i = 0; i < num_cells && (i * 2 + 5) < (int)len; i++) {
                     uint16_t cell_mv = (data[4 + i * 2] << 8) | data[5 + i * 2];
-                    stored_bms_values.cell_voltages[i] = cell_mv / 1000.0f;
+                    stored_bms_values.cell_mv[i] = cell_mv;
                 }
             }
             break;
@@ -191,6 +202,11 @@ static void bms_read_task(void *pvParameters) {
         if (bms_read_basic_info(response, &response_len) == ESP_OK) {
             if (is_valid_bms_response(response, response_len)) {
                 print_bms_values(response, response_len);
+                if (!is_connected) {
+                    ESP_LOGI(TAG, "BMS connected: TX=GPIO%d, RX=GPIO%d",
+                             pins_swapped ? BMS_UART_PIN_B : BMS_UART_PIN_A,
+                             pins_swapped ? BMS_UART_PIN_A : BMS_UART_PIN_B);
+                }
                 consecutive_failures = 0;
                 is_connected = true;
                 basic_ok = true;
@@ -209,6 +225,9 @@ static void bms_read_task(void *pvParameters) {
                     is_connected = false;
                     memset(&stored_bms_values, 0, sizeof(bms_values_t));
                 }
+                // Try the other pin order next: a BMS that was asleep at the
+                // power-on probe left the pins on whichever order came last.
+                set_pins(!pins_swapped);
                 vTaskDelay(pdMS_TO_TICKS(1000));
                 continue;
             }

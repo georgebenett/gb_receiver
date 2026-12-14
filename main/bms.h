@@ -24,7 +24,7 @@ typedef struct {
     float remaining_capacity;
     float nominal_capacity;
     uint8_t num_cells;
-    float cell_voltages[16];  // Assuming maximum 16 cells
+    uint16_t cell_mv[16];  // as the BMS reports them; a float round trip lost 1 mV
 } bms_values_t;
 
 // Function declarations

@@ -514,7 +514,7 @@ void usb_serial_send_stream_data(void) {
         // 16 cell voltages (mV), zero-padded past num_cells
         for (int i = 0; i < 16; i++) {
             int16_t cell_mv = (i < bms_values->num_cells)
-                                  ? (int16_t)(bms_values->cell_voltages[i] * 1000)
+                                  ? (int16_t)bms_values->cell_mv[i]
                                   : 0;
             idx += put_u16(&payload[idx], cell_mv);
         }

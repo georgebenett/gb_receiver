@@ -1227,10 +1227,9 @@ static void send_telemetry_task(void *pvParameters) {
                 .bms_cells = bms_values->num_cells,
                 .aux_on = aux_output_get_state(),
             };
-            // Cell voltages in mV, zero past num_cells. The remote doesn't show
-            // them, but they hold the frame layout.
+            // Cell voltages in mV, zero past num_cells: the remote's Cells screen.
             for (int i = 0; i < 16 && i < bms_values->num_cells; i++) {
-                t.cell_mv[i] = (int16_t)(bms_values->cell_voltages[i] * 1000);
+                t.cell_mv[i] = (int16_t)bms_values->cell_mv[i];
             }
 
             // Compact mcconf (motor poles, gear ratio, wheel diameter)
