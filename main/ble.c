@@ -317,10 +317,11 @@ static void adv_data_update(void)
     uint8_t d[sizeof(spp_adv_data) + 8];
     memcpy(d, spp_adv_data, sizeof(spp_adv_data));
     size_t n = sizeof(spp_adv_data);
-    esp_ble_bond_dev_t bonds[CONFIG_BT_SMP_MAX_BONDS];
+    // Heap, not stack: 1.4 KB, and the bond lookup's sscanf needs another 1.2 KB.
+    esp_ble_bond_dev_t *bonds = malloc(CONFIG_BT_SMP_MAX_BONDS * sizeof(*bonds));
     int nb = CONFIG_BT_SMP_MAX_BONDS;
     if (esp_ble_get_bond_device_list(&nb, bonds) != ESP_OK) nb = 0;
-    for (int i = 0; i < paired_count; i++) {
+    for (int i = 0; bonds != NULL && i < paired_count; i++) {
         bool bonded = false;
         for (int j = 0; j < nb; j++) {
             if (memcmp(bonds[j].bd_addr, paired_list[i].mac, 6) == 0) bonded = true;
@@ -331,6 +332,7 @@ static void adv_data_update(void)
         n += 6;
         break;
     }
+    free(bonds);
     esp_ble_gap_config_adv_data_raw(d, n);  // ADV_DATA_RAW_SET_COMPLETE restarts adv
 }
 
@@ -995,7 +997,7 @@ esp_err_t ble_spp_server_start(void)
     esp_ble_gap_register_callback(gap_event_handler);
     esp_ble_gatts_app_register(ESP_SPP_APP_ID);
 
-    ESP_ERROR_CHECK(xTaskCreate(adv_task, "ble_adv", 2048, NULL, 5, &adv_task_handle) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreate(adv_task, "ble_adv", 3072, NULL, 5, &adv_task_handle) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     slot_lock = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(xTaskCreate(ota_prep_task, "ota_prep", 3072, NULL, 1, &ota_prep_handle) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     xTaskNotifyGive(ota_prep_handle);
