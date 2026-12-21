@@ -1,5 +1,9 @@
 # GB Receiver
 
+<div align="center">
+  <img src="gb_receiver.jpg" width="30%" alt="GB Receiver board">
+</div>
+
 Firmware for the receiver side of the GB Remote system: an ESP32-C3 on the
 board that takes throttle from a [GB Remote](https://github.com/georgebenett/gb_remote)
 over BLE and drives a VESC over CAN, and reports VESC and JBD (Jiabaida)/Kaly
