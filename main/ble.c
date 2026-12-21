@@ -1040,6 +1040,10 @@ bool ble_is_connected(void) {
     return is_connected;
 }
 
+bool ble_remote_shutting_down(void) {
+    return remote_shutdown_requested;
+}
+
 void ble_refresh_advertising(void) {
     if (adv_task_handle != NULL) {
         xTaskNotify(adv_task_handle, ADV_TASK_NOTIFY_REFRESH_ADV, eSetBits);

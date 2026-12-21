@@ -65,6 +65,7 @@ typedef struct {
 esp_err_t ble_spp_server_init(void);
 esp_err_t ble_spp_server_start(void);
 bool ble_is_connected(void);
+bool ble_remote_shutting_down(void);  // remote announced its power-off, link not down yet
 void ble_reset_trip_distance(void);
 float ble_get_trip_km(void);
 // Request the BLE module to re-evaluate advertising state (used by the Wi-Fi

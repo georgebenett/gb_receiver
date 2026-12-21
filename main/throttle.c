@@ -87,7 +87,8 @@ void throttle_timeout_callback(TimerHandle_t xTimer)
     led_set_connection_state(false);
     // Only trigger failsafe if at least one packet was received — avoids a
     // spurious trigger on boot before the remote has had time to connect.
-    if (throttle_packet_received) {
+    // A remote that announced its power-off goes silent seconds before the link drops.
+    if (throttle_packet_received && !ble_remote_shutting_down()) {
         failsafe_trigger(FAILSAFE_REASON_THROTTLE_TIMEOUT);
     }
 }
@@ -296,6 +297,7 @@ static void send_throttle_task(void *pvParameters) {
             // brake input cancels it.
             float assist_min, assist_max, assist_release, assist_full, assist_decay;
             bool assist_ready = atomic_load(&assist_push_enabled) && ble_is_connected() &&
+                                !ble_remote_shutting_down() &&
                                 !bldc_interface_can_has_fault() &&
                                 assist_erpm_window(&assist_min, &assist_max, &assist_release,
                                                    &assist_full, &assist_decay);
