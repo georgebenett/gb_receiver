@@ -6,6 +6,7 @@
 #include <inttypes.h>
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "esp_core_dump.h"
 #include "driver/usb_serial_jtag.h"
 #include "ble.h"
 #include "throttle.h"
@@ -615,57 +616,26 @@ static void handle_cmd_get_paired_list(const binary_packet_t* packet) {
 
 static void handle_cmd_check_coredump(const binary_packet_t *packet) {
     (void)packet;
+    // Payload: [exists][size u16][first 16 bytes of the partition]
+    uint8_t payload[3 + 16] = {0};
+
+    // Checks the stored dump's CRC, so a half-written or stale one doesn't count.
+    size_t image_addr = 0, image_size = 0;
+    if (esp_core_dump_image_get(&image_addr, &image_size) != ESP_OK || image_size == 0) {
+        usb_serial_send_response(RSP_COREDUMP_INFO, payload, sizeof(payload));
+        return;
+    }
+
+    // 2 bytes on the wire, 64 KB partition: only an exactly-full dump is clipped.
+    payload[0] = 1;
+    put_u16(&payload[1], image_size > 0xFFFF ? 0xFFFF : (uint16_t)image_size);
     const esp_partition_t *part = esp_partition_find_first(
             ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, "coredump");
-
-    if (part == NULL) {
-        ESP_LOGW(TAG, "Coredump partition not found");
-        usb_serial_send_ack(CMD_CHECK_COREDUMP, ERR_NO_COREDUMP);
-        return;
+    if (part != NULL) {
+        esp_partition_read(part, 0, &payload[3], 16);
     }
-
-    uint8_t check_buf[256];
-    esp_err_t err = esp_partition_read(part, 0, check_buf, sizeof(check_buf));
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to read coredump partition: %s", esp_err_to_name(err));
-        usb_serial_send_ack(CMD_CHECK_COREDUMP, ERR_READ_FAILED);
-        return;
-    }
-
-    bool is_empty = true;
-    for (int i = 0; i < (int)sizeof(check_buf); i++) {
-        if (check_buf[i] != 0xFF) {
-            is_empty = false;
-            break;
-        }
-    }
-
-    bool has_coredump = false;
-    uint32_t reported_size = 0;
-
-    if (!is_empty) {
-        bool found_elf = false;
-        for (int off = 0; off < (int)sizeof(check_buf) - 4; off++) {
-            if (check_buf[off] == 0x7F && check_buf[off + 1] == 'E' &&
-                check_buf[off + 2] == 'L' && check_buf[off + 3] == 'F') {
-                found_elf = true;
-                break;
-            }
-        }
-        if (found_elf) {
-            has_coredump = true;
-            reported_size = part->size;
-        }
-    }
-
-    uint8_t payload[3 + 16];
-    uint16_t idx = 0;
-    payload[idx++] = has_coredump ? 1 : 0;
-    idx += put_u16(&payload[idx], (uint16_t)reported_size);
-    for (int i = 0; i < 16; i++) {
-        payload[idx++] = check_buf[i];
-    }
-    usb_serial_send_response(RSP_COREDUMP_INFO, payload, idx);
+    ESP_LOGW(TAG, "Coredump stored: %" PRIu32 " bytes", (uint32_t)image_size);
+    usb_serial_send_response(RSP_COREDUMP_INFO, payload, sizeof(payload));
 }
 
 static void handle_cmd_get_coredump(const binary_packet_t *packet) {
