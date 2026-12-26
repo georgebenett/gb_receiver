@@ -1,6 +1,7 @@
 #!/bin/bash
-# Build gb_receiver and copy its app image into the sibling remotes'
-# firmware/receiver_fw/. They flash it into rx_fw and push it to older
+# Build gb_receiver and copy its app image into the Dual Pro's
+# firmware/receiver_fw/. gb_remote (Lite, Dual) stays on v3.1.0, from main.
+# The remote flashes it into rx_fw and pushes it to older
 # receivers over BLE. Also syncs the shared main/gb_protocol.h.
 #   bundle_to_remotes.sh [image.bin]   copy that image instead of building
 #                                      (build_and_release.sh passes its release bin)
@@ -21,7 +22,7 @@ if [ -z "$BIN" ]; then
 fi
 
 VERSION=$(grep -E '^#define FW_VERSION' main/version.h | sed -E 's/.*"([^"]+)".*/\1/')
-for remote_fw in ../gb_remote/firmware ../gb_remote_dual_pro/firmware; do
+for remote_fw in ../gb_remote_dual_pro/firmware; do
     if [ -d "$remote_fw" ]; then
         mkdir -p "$remote_fw/receiver_fw"
         # The remote CMake flashes the one gb_receiver*.bin it finds, so drop older ones.
