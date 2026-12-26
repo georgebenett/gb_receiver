@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "wifi_ap.h"
 
+#include <stdatomic.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -28,7 +29,7 @@ extern float ble_get_trip_km(void);
 #define WIFI_AP_CHANNEL    1
 #define WIFI_AP_MAX_CONN   1
 
-static bool running = false;
+static atomic_bool running;
 static httpd_handle_t server = NULL;
 static esp_netif_t *ap_netif = NULL;
 static bool netif_event_inited = false;
@@ -102,7 +103,7 @@ static const char index_html[] =
 "if(!r.remotes.length){list.outerHTML='<div id=scanList class=empty>Waiting for remotes...</div>';return;}"
 "r.remotes.sort((a,b)=>b.rssi-a.rssi);"
 "list.outerHTML='<div id=scanList>'+r.remotes.map(x=>'<div class=item><span><b>'+x.name+'</b><br><span class=mac>'+x.mac+'</span></span><span>'+x.quality+bars(x.quality)+' <button style=\"width:auto;padding:4px 10px;display:inline\" onclick=\"pair(\\''+x.mac+'\\','+x.addr_type+')\">Pair</button></span></div>').join('')+'</div>';}"
-"async function pair(mac,t){await api('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mac,addr_type:t})});clearInterval(scanT);document.getElementById('scanCard').style.display='none';document.getElementById('scanBtn').disabled=false;alert('Paired. Wi-Fi will close in 3s so the remote can connect.');tick();}"
+"async function pair(mac,t){const r=await api('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mac,addr_type:t})});if(!r.ok){alert('Not paired. This remote is already on the list, or the list is full (4). Remove one and try again.');return;}clearInterval(scanT);document.getElementById('scanCard').style.display='none';document.getElementById('scanBtn').disabled=false;alert('Paired. Wi-Fi will close in 3s so the remote can connect.');tick();}"
 "async function unpair(mac){if(!confirm('Unpair '+mac+'?'))return;await api('/api/unpair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mac})});tick();}"
 "async function resetOdo(){if(!confirm('Reset trip odometer?'))return;await api('/api/reset_odo',{method:'POST'});tick();}"
 "function fwMsg(t){const m=document.getElementById('fwMsg');m.style.display='block';m.textContent=t;}"
@@ -523,6 +524,10 @@ esp_err_t wifi_ap_start(void)
         return err;
     }
     running = true;
+    // A remote that connected while we were starting saw nothing to stop.
+    if (ble_is_connected()) {
+        return wifi_ap_stop();
+    }
     // Pause BLE advertising — the AP owns the radio while it's up.
     ble_refresh_advertising();
     ESP_LOGI(TAG, "SoftAP started: SSID=%s pass=%s", apc.ap.ssid, WIFI_AP_PASSWORD);
@@ -531,10 +536,9 @@ esp_err_t wifi_ap_start(void)
 
 esp_err_t wifi_ap_stop(void)
 {
-    if (!running) return ESP_OK;
+    if (!atomic_exchange(&running, false)) return ESP_OK;
     if (server) { httpd_stop(server); server = NULL; }
     esp_wifi_stop();
-    running = false;
     ESP_LOGI(TAG, "SoftAP stopped");
     ble_refresh_advertising();
     return ESP_OK;
