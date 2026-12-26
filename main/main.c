@@ -121,19 +121,9 @@ void app_main(void) {
     esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, ESP_PWR_LVL_P9);
     esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_SCAN, ESP_PWR_LVL_P9);
 
-    ret = ble_spp_server_start();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to start BLE SPP server: %s", esp_err_to_name(ret));
-        return;
-    }
-
-    ESP_LOGI(TAG, "BLE SPP server started successfully");
-
     // Wi-Fi stack is initialized here so the SoftAP fallback can start quickly
     // when the idle timer fires; the AP itself stays off until then.
     wifi_ap_init();
-
-    usb_serial_start_task();
 
     // Initialize CAN interface for VESC communication
     bldc_interface_can_init(CAN_TX_PIN, CAN_RX_PIN);
@@ -159,4 +149,16 @@ void app_main(void) {
     ESP_ERROR_CHECK(xTaskCreate(bldc_interface_can_rx_task, "can_rx_task", 4096, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreate(vesc_task, "vesc_task", 4096, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreate(ota_boot_verifier_task, "ota_verify", 2048, NULL, 1, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+
+    // Bluetooth last: a remote that connects before throttle_init() has made the
+    // timeout timer would ride without the lost-link check.
+    ret = ble_spp_server_start();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start BLE SPP server: %s", esp_err_to_name(ret));
+        return;
+    }
+
+    ESP_LOGI(TAG, "BLE SPP server started successfully");
+
+    usb_serial_start_task();
 }
