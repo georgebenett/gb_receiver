@@ -22,7 +22,6 @@ static const char *TAG = "BLDC_CAN";
 
 // Configuration
 #define CAN_BAUD_RATE TWAI_TIMING_CONFIG_500KBITS()  // 500 kbps
-#define MAX_DETECTED_VESCS 4  // Maximum number of VESCs to track
 #define FAULT_HOLD_MS 3000
 #define VESC_DETECTION_TIMEOUT_MS 5000  // Consider VESC inactive after 5s without STATUS messages
 
@@ -44,6 +43,8 @@ typedef struct {
     bool active;
     int32_t erpm;               // Last known ERPM from STATUS packet
     uint32_t erpm_timestamp_ms; // When erpm was last updated
+    uint32_t status_ms;         // Its last STATUS packet...
+    bool status_slow;           // ...came later than STATUS_FAST_MS after the one before
 } detected_vesc_t;
 
 static detected_vesc_t detected_vescs[MAX_DETECTED_VESCS] = {0};
@@ -57,6 +58,15 @@ static void(*rx_mcconf_temp_func)(mc_temp_config_t *conf) = NULL;
 static void(*vesc_dropout_func)(uint8_t id) = NULL;
 
 static mc_temp_config_t mc_temp_config;
+
+// All replies come to our one ID, and only the last frame says from whom: two at
+// once mix up. So one question at a time, see bldc_interface_can_poll().
+#define ANSWER_TIMEOUT_MS 30
+#define VALUES_EVERY_MS 50
+#define STATUS_FAST_MS 45  // a VESC that reports its speed this often is not asked for it
+static volatile bool awaiting;
+static uint32_t asked_ms;
+static volatile bool mcconf_due;
 
 // Forward declarations
 static esp_err_t can_transmit_eid(uint32_t eid, const uint8_t *data, uint8_t len);
@@ -370,33 +380,35 @@ void bldc_interface_can_send_command(uint8_t *data, uint16_t len) {
     send_command_to_id(get_primary_vesc_id(), data, len, 0);
 }
 
-// Apply forward drive current to every active VESC. Direct VESC API — bypasses
-// the nunchuck/ppm/adc app layer so behavior is independent of per-rider app config.
-void bldc_interface_can_set_current_rel_all(float current_rel) {
+// Drive current. Direct VESC API — bypasses the nunchuck/ppm/adc app layer so
+// behavior is independent of per-rider app config.
+void bldc_interface_can_set_current_rel_at(uint8_t index, float current_rel) {
+    if (index >= num_detected_vescs || !detected_vescs[index].active) return;
     uint8_t buffer[4];
-    int32_t index = 0;
-    buffer_append_float32(buffer, current_rel, 1e5, &index);
+    int32_t ind = 0;
+    buffer_append_float32(buffer, current_rel, 1e5, &ind);
+    can_transmit_eid(detected_vescs[index].id | ((uint32_t)CAN_PACKET_SET_CURRENT_REL << 8), buffer, 4);
+}
 
+void bldc_interface_can_set_current_rel_all(float current_rel) {
     for (int i = 0; i < num_detected_vescs; i++) {
-        if (detected_vescs[i].active) {
-            uint32_t eid = detected_vescs[i].id | ((uint32_t)CAN_PACKET_SET_CURRENT_REL << 8);
-            can_transmit_eid(eid, buffer, 4);
-        }
+        bldc_interface_can_set_current_rel_at(i, current_rel);
     }
 }
 
 
-// Apply regenerative braking to every active VESC.
-void bldc_interface_can_set_current_brake_rel_all(float current_rel) {
+// Regenerative braking.
+void bldc_interface_can_set_current_brake_rel_at(uint8_t index, float current_rel) {
+    if (index >= num_detected_vescs || !detected_vescs[index].active) return;
     uint8_t buffer[4];
-    int32_t index = 0;
-    buffer_append_float32(buffer, current_rel, 1e5, &index);
+    int32_t ind = 0;
+    buffer_append_float32(buffer, current_rel, 1e5, &ind);
+    can_transmit_eid(detected_vescs[index].id | ((uint32_t)CAN_PACKET_SET_CURRENT_BRAKE_REL << 8), buffer, 4);
+}
 
+void bldc_interface_can_set_current_brake_rel_all(float current_rel) {
     for (int i = 0; i < num_detected_vescs; i++) {
-        if (detected_vescs[i].active) {
-            uint32_t eid = detected_vescs[i].id | ((uint32_t)CAN_PACKET_SET_CURRENT_BRAKE_REL << 8);
-            can_transmit_eid(eid, buffer, 4);
-        }
+        bldc_interface_can_set_current_brake_rel_at(i, current_rel);
     }
 }
 
@@ -467,9 +479,22 @@ int32_t bldc_interface_can_get_erpm_at(uint8_t index) {
     return detected_vescs[index].erpm;
 }
 
+bool bldc_interface_can_get_fresh_erpm(uint8_t index, uint32_t max_age_ms, int32_t *erpm) {
+    if (index >= num_detected_vescs || !detected_vescs[index].active) return false;
+    if (xTaskGetTickCount() * portTICK_PERIOD_MS - detected_vescs[index].erpm_timestamp_ms > max_age_ms) return false;
+    *erpm = detected_vescs[index].erpm;
+    return true;
+}
+
 uint8_t bldc_interface_can_get_id_at(uint8_t index) {
     if (index >= num_detected_vescs) return 0;
     return detected_vescs[index].id;
+}
+
+static void ask(uint8_t vesc_id, uint8_t *cmd, uint8_t len) {
+    asked_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    awaiting = true;
+    send_command_to_id(vesc_id, cmd, len, 0);
 }
 
 // Wrapper functions for complex commands
@@ -481,9 +506,46 @@ void bldc_interface_can_get_values(void) {
     for (int i = 0; i < num_detected_vescs; i++) {
         const detected_vesc_t *v = &detected_vescs[next++ % num_detected_vescs];
         if (v->active) {
-            send_command_to_id(v->id, &cmd, 1, 0);
+            ask(v->id, &cmd, 1);
             return;
         }
+    }
+}
+
+// ERPM and controller ID only: 3 frames. The ID, as two motors on one VESC
+// answer under the same sender ID.
+#define SPEED_MASK ((1u << 7) | (1u << 17))
+
+static void ask_speed(uint32_t now_ms) {
+    static uint8_t next;
+    uint8_t cmd[5] = {COMM_GET_VALUES_SELECTIVE};
+    int32_t ind = 1;
+    buffer_append_uint32(cmd, SPEED_MASK, &ind);
+    for (int i = 0; i < num_detected_vescs; i++) {
+        const detected_vesc_t *v = &detected_vescs[next++ % num_detected_vescs];
+        if (v->active && (v->status_slow || now_ms - v->status_ms > STATUS_FAST_MS)) {
+            ask(v->id, cmd, sizeof(cmd));
+            return;
+        }
+    }
+}
+
+void bldc_interface_can_poll(bool speeds) {
+    static uint32_t values_ms;
+    uint32_t now_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    if (awaiting && now_ms - asked_ms < ANSWER_TIMEOUT_MS) {
+        return;
+    }
+    awaiting = false;
+    if (mcconf_due && primary_vesc_detected) {
+        mcconf_due = false;
+        uint8_t cmd = COMM_GET_MCCONF_TEMP;
+        ask(primary_vesc_id, &cmd, 1);
+    } else if (now_ms - values_ms >= VALUES_EVERY_MS) {
+        values_ms = now_ms;
+        bldc_interface_can_get_values();
+    } else if (speeds) {
+        ask_speed(now_ms);
     }
 }
 
@@ -493,9 +555,8 @@ void bldc_interface_can_get_mcconf_temp(void) {
         ESP_LOGW(TAG, "Cannot request MC config: no VESC detected yet");
         return;
     }
-    uint8_t cmd = COMM_GET_MCCONF_TEMP;
     ESP_LOGI(TAG, "Requesting MC config from VESC ID=%d", vesc_id);
-    bldc_interface_can_send_command(&cmd, 1);
+    mcconf_due = true;  // sent by bldc_interface_can_poll()
 }
 
 // The VESC forgets a fault about half a second after it stops the motor, and the
@@ -511,8 +572,29 @@ static void note_fault(uint8_t code) {
     }
 }
 
+// Keep one VESC's ERPM, whichever way it came: failsafe, traction control and
+// ABS judge every motor. Returns it as kept.
+static int32_t note_erpm(uint8_t id, int32_t erpm) {
+    // Discard ERPM values that exceed any physical limit — these occur during
+    // VESC motor detection when the controller sweeps at high electrical
+    // frequencies and would otherwise produce absurd speeds on the remote.
+    if (erpm > MAX_VALID_ERPM || erpm < -MAX_VALID_ERPM) {
+        ESP_LOGD(TAG, "Discarding out-of-range ERPM=%"PRId32" (motor detection?)", erpm);
+        erpm = 0;
+    }
+    for (int i = 0; i < num_detected_vescs; i++) {
+        if (detected_vescs[i].id == id) {
+            detected_vescs[i].erpm = erpm;
+            detected_vescs[i].erpm_timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+            break;
+        }
+    }
+    return erpm;
+}
+
 static void process_response_packet(unsigned char *data, unsigned int len) {
     if (!len) return;
+    awaiting = false;
 
     int32_t ind = 0;
     unsigned char id = data[0];
@@ -542,6 +624,11 @@ static void process_response_packet(unsigned char *data, unsigned int len) {
             status_5_received = true;
         }
         update_and_notify_values();
+    } break;
+    case COMM_GET_VALUES_SELECTIVE: {
+        if (len < 9 || buffer_get_uint32(data, &ind) != SPEED_MASK) break;
+        int32_t erpm = buffer_get_int32(data, &ind);
+        note_erpm(data[ind], erpm);
     } break;
     case COMM_GET_MCCONF_TEMP: {
         if (len < 49) {
@@ -822,20 +909,12 @@ static void process_status_message(uint8_t id, uint8_t *data, uint8_t len) {
 
     int32_t raw_rpm = buffer_get_int32(data, &ind);
 
-    // Discard ERPM values that exceed any physical limit — these occur during
-    // VESC motor detection when the controller sweeps at high electrical
-    // frequencies and would otherwise produce absurd speeds on the remote.
-    if (raw_rpm > MAX_VALID_ERPM || raw_rpm < -MAX_VALID_ERPM) {
-        ESP_LOGD(TAG, "Discarding out-of-range ERPM=%"PRId32" (motor detection?)", raw_rpm);
-        raw_rpm = 0;
-    }
-
-    // Always track ERPM per-VESC — required for failsafe speed assessment across all motors
+    raw_rpm = note_erpm(id, raw_rpm);
     uint32_t now_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
     for (int i = 0; i < num_detected_vescs; i++) {
         if (detected_vescs[i].id == id) {
-            detected_vescs[i].erpm = raw_rpm;
-            detected_vescs[i].erpm_timestamp_ms = now_ms;
+            detected_vescs[i].status_slow = now_ms - detected_vescs[i].status_ms > STATUS_FAST_MS;
+            detected_vescs[i].status_ms = now_ms;
             break;
         }
     }

@@ -44,13 +44,21 @@ typedef enum {
   GB_CMD_OTA_END = 0x0C,   // [] verify, switch slot, reboot; early, it aborts
   GB_CMD_ALLOW_PAIRING = 0x0D, // [] -> status [0x0D, gb_pair_status_t]; the
                                // sender then disconnects to free the receiver
+  GB_CMD_FORGET = 0x0E, // [gb_forget_t] -> status [0x0E, gb_pair_status_t,
+                        // gb_forget_t]; ME ends with the receiver dropping us
+  GB_CMD_SET_GRIP = 0x0F, // [traction 0 off, 1 low, 2 high; abs on]
 } gb_cmd_t;
 
 typedef enum {
-  GB_PAIR_OPEN = 0,
+  GB_PAIR_OPEN = 0,   // done
   GB_PAIR_MOVING = 1, // wheels turning
   GB_PAIR_FULL = 2,   // no room for another remote
 } gb_pair_status_t;
+
+typedef enum {
+  GB_FORGET_ME = 0,     // take the sender off the list
+  GB_FORGET_OTHERS = 1, // keep only the sender
+} gb_forget_t;
 
 // Every OTA reply is [cmd, gb_ota_status_t, next_offset u32] on status.
 typedef enum {
@@ -105,6 +113,10 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
 #define GB_STATUS_FLAG_FAILSAFE (1u << 3)
 #define GB_STATUS_FLAG_BMS (1u << 4)
 
+#define GB_GRIP_TRACTION 0x03    // traction level as applied
+#define GB_GRIP_ABS (1u << 2)    // ABS on
+#define GB_GRIP_READY (1u << 3)  // wheel speeds arrive often enough for both
+
 typedef struct __attribute__((packed)) {
   uint8_t id; // GB_STATUS_FRAME
   uint8_t flags;
@@ -114,9 +126,10 @@ typedef struct __attribute__((packed)) {
   uint8_t assist_strength_pct;
   uint8_t assist_decay;
   uint32_t uptime_s;
+  uint8_t grip; // GB_GRIP_*; receivers before 4.0.0 stop short of it
 } gb_status_frame_t;
 
-_Static_assert(sizeof(gb_status_frame_t) == 11, "status frame is 11 bytes");
+_Static_assert(sizeof(gb_status_frame_t) == 12, "status frame is 12 bytes");
 
 static inline uint16_t gb_rd_u16(const uint8_t *p) {
   return (uint16_t)(p[0] | (uint16_t)p[1] << 8);

@@ -111,6 +111,7 @@ static TaskHandle_t adv_task_handle = NULL;
 
 #define GUEST_AUTH_MS 10000              // a stranger that never authenticates is dropped
 static _Atomic int64_t pair_until_us;    // GB_CMD_ALLOW_PAIRING: a new remote may join until then
+static atomic_bool forget_me;            // GB_CMD_FORGET: adv_task takes the remote off the list
 static atomic_bool guest;                // the connected remote is not on paired_list yet
 
 static ble_scan_entry_t scan_results[BLE_SCAN_MAX_RESULTS];
@@ -360,6 +361,12 @@ static void adv_task(void *pvParameters)
                 esp_ble_gap_disconnect(spp_remote_bda);
             }
             notification = ADV_TASK_NOTIFY_REFRESH_ADV;  // the pairing time is over
+        }
+        if (forget_me) {
+            vTaskDelay(pdMS_TO_TICKS(300));  // the reply first: removing cuts the link
+            ble_unpair_remote_by_mac(spp_remote_bda);
+            forget_me = false;
+            continue;  // it notified us to reload
         }
         // Filter-accept-list ops fail with HCI "Cmd Disallowed" while
         // advertising is using the list, so pause adv around the resync.
@@ -842,6 +849,8 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_
                         }
                     } else if (cmd == GB_CMD_SET_SPEED_LIMIT && p_data->write.len >= 2) {
                         throttle_set_speed_limit(p_data->write.value[1]);
+                    } else if (cmd == GB_CMD_SET_GRIP && p_data->write.len >= 3) {
+                        throttle_set_grip(p_data->write.value[1], p_data->write.value[2] != 0);
                     } else if (cmd == GB_CMD_SET_CURRENT_SCALE && p_data->write.len >= 2) {
                         throttle_set_current_scale(p_data->write.value[1]);
                     } else if (cmd == GB_CMD_ALLOW_PAIRING) {
@@ -854,6 +863,25 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_
                         esp_ble_gatts_send_indicate(spp_gatts_if, spp_conn_id,
                             spp_handle_table[SPP_IDX_SPP_STATUS_VAL],
                             sizeof(rsp), rsp, false);
+                    } else if (cmd == GB_CMD_FORGET && p_data->write.len >= 2 &&
+                               p_data->write.value[1] <= GB_FORGET_OTHERS) {
+                        uint8_t who = p_data->write.value[1];
+                        uint8_t rsp[3] = {cmd, failsafe_board_stopped() ? GB_PAIR_OPEN : GB_PAIR_MOVING, who};
+                        esp_ble_gatts_send_indicate(spp_gatts_if, spp_conn_id,
+                            spp_handle_table[SPP_IDX_SPP_STATUS_VAL],
+                            sizeof(rsp), rsp, false);
+                        if (rsp[1] != GB_PAIR_OPEN) break;
+                        if (who == GB_FORGET_ME) {
+                            forget_me = true;
+                            xTaskNotify(adv_task_handle, ADV_TASK_NOTIFY_REFRESH_ADV, eSetBits);
+                            break;
+                        }
+                        for (int i = paired_count - 1; i >= 0; i--) {
+                            ble_paired_entry_t other = paired_list[i];
+                            if (memcmp(other.mac, spp_remote_bda, 6) != 0) {
+                                ble_unpair_remote_by_mac(other.mac);
+                            }
+                        }
                     } else if (cmd >= GB_CMD_OTA_BEGIN && cmd <= GB_CMD_OTA_END) {
                         ota_handle_cmd(p_data->write.value, p_data->write.len);
                     }
@@ -884,6 +912,7 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_
     	    throttle_set_assist_push(false);    // until this remote sends its own setting
     	    throttle_set_speed_limit(0);        // until this remote sends its own setting
     	    throttle_set_current_scale(100);    // until this remote sends its own setting
+    	    throttle_set_grip(0, false);        // until this remote sends its own setting
     	    throttle_reset_value();  // Reset to THROTTLE_NEUTRAL_VALUE on new connection
     	    throttle_start_timeout_monitor();
             bldc_interface_can_get_mcconf_temp(); // Fetch compact motor config for BLE telemetry
@@ -915,8 +944,9 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_
     	    throttle_stop_timeout_monitor();
     	    if (guest) {
     	        guest = false;  // never had the throttle: no link to lose
-    	    } else if (esp_timer_get_time() < pair_until_us && failsafe_board_stopped()) {
-    	        ESP_LOGI(GATTS_TABLE_TAG, "Remote stepped aside for a new one - failsafe skipped");
+    	    } else if (failsafe_board_stopped() && (esp_timer_get_time() < pair_until_us ||
+    	                                            forget_me || paired_find_index(spp_remote_bda) < 0)) {
+    	        ESP_LOGI(GATTS_TABLE_TAG, "Remote stepped aside or was removed - failsafe skipped");
     	    } else if (remote_shutdown_requested) {
     	        remote_shutdown_requested = false;  // Intentional power-off, not a lost link
     	        ESP_LOGI(GATTS_TABLE_TAG, "Clean shutdown disconnect - failsafe skipped");
@@ -1202,7 +1232,7 @@ static void trip_nvs_save(void) {
  *   6 assist decay      7-10 uptime s (u32)
  * The remote shows the settings as applied here and raises the faults. */
 static void send_status_frame(void) {
-    uint8_t set[4];
+    uint8_t set[5];
     throttle_get_settings(set);
     gb_status_frame_t f = {
         .id = GB_STATUS_FRAME,
@@ -1214,6 +1244,7 @@ static void send_status_frame(void) {
         .assist_strength_pct = set[2],
         .assist_decay = set[3],
         .uptime_s = (uint32_t)(esp_timer_get_time() / 1000000),
+        .grip = set[4],
     };
     esp_ble_gatts_send_indicate(spp_gatts_if, spp_conn_id,
         spp_handle_table[SPP_IDX_SPP_STATUS_VAL], sizeof(f), (uint8_t *)&f, false);

@@ -23,7 +23,9 @@ void throttle_set_smart_reverse(bool enabled);  // setting owned by the remote, 
 void throttle_set_no_reverse(bool enabled);     // setting owned by the remote, sent over BLE
 void throttle_set_assist_push(bool enabled);    // setting owned by the remote, sent over BLE
 void throttle_set_assist_params(uint8_t strength_pct, uint8_t decay_rpm_s);  // ditto
-void throttle_get_settings(uint8_t out[4]);  // [flags smart|no_rev<<1|assist<<2, speed_limit, strength%, decay] echoed to the remote
+void throttle_get_settings(uint8_t out[5]);  // [flags smart|no_rev<<1|assist<<2, speed_limit, strength%, decay, grip GB_GRIP_*] echoed to the remote
 void throttle_set_current_scale(uint8_t pct);  // ride profile's share of max drive current, 1..100; brakes unscaled
 void throttle_set_speed_limit(uint8_t cap_kmh);  // setting owned by the remote, sent over BLE; 0 = off
+void throttle_set_grip(uint8_t traction, bool abs_on);  // ditto; traction_level_t, see grip.h
+bool throttle_grip_wanted(void);  // either is on: wheel speeds are needed often
 

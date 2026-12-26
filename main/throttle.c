@@ -14,6 +14,8 @@
 #include "smart_reverse.h"
 #include "assist_push.h"
 #include "speed_limit.h"
+#include "grip.h"
+#include "gb_protocol.h"
 #include "ble.h"
 #include <math.h>
 
@@ -230,13 +232,100 @@ static bool assist_erpm_window(float *min_erpm, float *max_erpm, float *release_
 // Rider-picked cap, in km/h; 0 = off. Set from the remote, see throttle.h.
 static _Atomic uint8_t speed_limit_kmh = 0;
 
-void throttle_get_settings(uint8_t out[4])
+// Traction control and ABS, see grip.h.
+static _Atomic uint8_t traction_level = TRACTION_OFF;
+static _Atomic bool abs_enabled = false;
+static _Atomic bool grip_ready = false;
+
+void throttle_set_grip(uint8_t traction, bool abs_on)
+{
+    atomic_store(&traction_level, traction < TRACTION_LEVELS ? traction : TRACTION_OFF);
+    atomic_store(&abs_enabled, abs_on);
+    ESP_LOGI(THROTTLE_TAG, "Traction %u, ABS %s", traction, abs_on ? "on" : "off");
+}
+
+bool throttle_grip_wanted(void)
+{
+    return atomic_load(&traction_level) != TRACTION_OFF || atomic_load(&abs_enabled);
+}
+
+// The throttle task's own view of each wheel.
+static struct {
+    bool ready;                     // `ground` is being followed
+    bool driving, braking;          // what this loop commanded, then the last one
+    float ground;                   // km/h
+    float kmh[MAX_DETECTED_VESCS];  // < 0: not to be trusted, that motor gets the plain command
+    float steady_s[MAX_DETECTED_VESCS];  // its speed has kept coming for this long
+    bool turned[MAX_DETECTED_VESCS];  // a motor that never ran says nothing about the ground
+    float current[MAX_DETECTED_VESCS];
+    abs_wheel_t brake[MAX_DETECTED_VESCS];
+} grip;
+
+static void grip_read(void)
+{
+    float erpm_per_kmh, slowest = INFINITY, fastest = -1.0f;
+    bool known = erpm_per_kmh_factor(&erpm_per_kmh, NULL);
+    bool all = known && bldc_interface_can_get_detected_vesc_count() > 0;
+    for (int i = 0; i < MAX_DETECTED_VESCS; i++) {
+        int32_t erpm;
+        grip.kmh[i] = -1.0f;
+        if (!bldc_interface_can_get_fresh_erpm(i, GRIP_MAX_AGE_MS, &erpm)) {
+            grip.steady_s[i] = 0.0f;
+        } else if (grip.steady_s[i] < GRIP_STEADY_S) {
+            grip.steady_s[i] += THROTTLE_LOOP_MS / 1000.0f;
+        } else if (known) {
+            grip.kmh[i] = fabsf((float)erpm) / erpm_per_kmh;
+            grip.turned[i] |= grip.kmh[i] > 1.0f;
+            fastest = fmaxf(fastest, grip.kmh[i]);
+            if (grip.turned[i]) slowest = fminf(slowest, grip.kmh[i]);
+        }
+        if (grip.kmh[i] < 0.0f && i < bldc_interface_can_get_detected_vesc_count()) all = false;
+        if (!grip.driving) grip.current[i] = 0.0f;
+        if (!grip.braking) grip.brake[i] = ABS_WHEEL_IDLE;
+    }
+    if (fastest < 0.0f) {
+        grip.ground = 0.0f;
+    } else if (!grip.ready) {
+        grip.ground = fastest;
+    } else {
+        grip.ground = grip_ground(grip.ground, fminf(slowest, fastest), fastest, grip.driving,
+                                  atomic_load(&traction_level), THROTTLE_LOOP_MS / 1000.0f);
+    }
+    grip.ready = fastest >= 0.0f;
+    grip.driving = grip.braking = false;
+    atomic_store(&grip_ready, all);
+}
+
+static void drive_all(float current)
+{
+    grip.driving = true;
+    for (int i = 0; i < MAX_DETECTED_VESCS; i++) {
+        float c = grip.kmh[i] < 0.0f ? (grip.current[i] = fabsf(current))
+            : traction_step(&grip.current[i], atomic_load(&traction_level), grip.ground,
+                            grip.kmh[i], fabsf(current), THROTTLE_LOOP_MS / 1000.0f);
+        bldc_interface_can_set_current_rel_at(i, copysignf(c, current));
+    }
+}
+
+static void brake_all(float current)
+{
+    grip.braking = true;
+    for (int i = 0; i < MAX_DETECTED_VESCS; i++) {
+        float share = grip.kmh[i] < 0.0f || !atomic_load(&abs_enabled) ? 1.0f
+            : abs_step(&grip.brake[i], grip.ground, grip.kmh[i], THROTTLE_LOOP_MS / 1000.0f);
+        bldc_interface_can_set_current_brake_rel_at(i, current * share);
+    }
+}
+
+void throttle_get_settings(uint8_t out[5])
 {
     out[0] = atomic_load(&smart_reverse_enabled) | (atomic_load(&no_reverse_enabled) << 1) |
              (atomic_load(&assist_push_enabled) << 2);
     out[1] = atomic_load(&speed_limit_kmh);
     out[2] = atomic_load(&assist_strength_pct);
     out[3] = atomic_load(&assist_decay_rpm_s);
+    out[4] = atomic_load(&traction_level) | (atomic_load(&abs_enabled) ? GB_GRIP_ABS : 0) |
+             (atomic_load(&grip_ready) ? GB_GRIP_READY : 0);
 }
 
 static _Atomic uint8_t current_scale_pct = 100;
@@ -279,13 +368,18 @@ static void send_throttle_task(void *pvParameters) {
         if (failsafe_is_active()) {
             smart_rev = (smart_reverse_t){0};  // re-arm from scratch after failsafe
             assist = (assist_push_t){0};
+            grip.ready = false;
         } else {
+            grip_read();
             uint16_t raw = throttle_get_value();
             uint8_t value = (raw > 255) ? 255 : (uint8_t)raw;
             float brake = (value < THROTTLE_NEUTRAL_VALUE)
                 ? (float)(THROTTLE_NEUTRAL_VALUE - value) / (float)THROTTLE_NEUTRAL_VALUE
                 : 0.0f;
-            bool stopped = bldc_interface_can_get_max_abs_erpm() < THROTTLE_STOPPED_ERPM;
+            // Wheels standing still on a sliding board are not a stop: with ABS on
+            // they are braked, never driven backwards.
+            bool sliding = atomic_load(&abs_enabled) && grip.ground >= ABS_MIN_KMH;
+            bool stopped = bldc_interface_can_get_max_abs_erpm() < THROTTLE_STOPPED_ERPM && !sliding;
 
             bool no_reverse = atomic_load(&no_reverse_enabled);
             bool smart_reverse = atomic_load(&smart_reverse_enabled) && !no_reverse;
@@ -337,7 +431,7 @@ static void send_throttle_task(void *pvParameters) {
                                       (float)(255 - THROTTLE_NEUTRAL_VALUE);
                     if (erpm < -THROTTLE_STOPPED_ERPM) {
                         // Moving reverse, rider wants forward — brake first.
-                        bldc_interface_can_set_current_brake_rel_all(magnitude);
+                        brake_all(magnitude);
                     } else {
                         // Stopped or already forward — scaled by the ride
                         // profile, then ceilinged by the speed limit
@@ -354,22 +448,21 @@ static void send_throttle_task(void *pvParameters) {
                         } else {
                             speed_limit_state.current = magnitude; // stay caught up for when it's turned on
                         }
-                        bldc_interface_can_set_current_rel_all(magnitude);
+                        drive_all(magnitude);
                     }
                 } else {
                     float magnitude = (float)(THROTTLE_NEUTRAL_VALUE - value) /
                                       (float)THROTTLE_NEUTRAL_VALUE;
-                    if (erpm > THROTTLE_STOPPED_ERPM) {
+                    if (erpm > THROTTLE_STOPPED_ERPM || (sliding && erpm >= -THROTTLE_STOPPED_ERPM)) {
                         // Moving forward, rider wants brake or reverse — brake first.
-                        bldc_interface_can_set_current_brake_rel_all(magnitude);
+                        brake_all(magnitude);
                     } else if (smart_reverse || no_reverse) {
                         // Smart reverse only reverses via the duty ramp above; below its
                         // 92% entry point, or with reverse off, a stopped board holds brake.
-                        bldc_interface_can_set_current_brake_rel_all(magnitude);
+                        brake_all(magnitude);
                     } else {
                         // Stopped or already reverse — drive reverse.
-                        bldc_interface_can_set_current_rel_all(
-                            -magnitude * atomic_load(&current_scale_pct) / 100.0f);
+                        drive_all(-magnitude * atomic_load(&current_scale_pct) / 100.0f);
                     }
                 }
             }

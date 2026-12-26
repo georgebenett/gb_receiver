@@ -60,10 +60,10 @@ static void ota_boot_verifier_task(void *arg) {
 
 static void vesc_task(void *pvParameters) {
     uint32_t config_retry_counter = 0;
-    const uint32_t CONFIG_RETRY_INTERVAL = 100; // Retry every 100 iterations = 5 seconds
+    const uint32_t CONFIG_RETRY_INTERVAL = 5000 / CAN_POLL_MS; // iterations
 
     while (1) {
-        bldc_interface_can_get_values();
+        bldc_interface_can_poll(throttle_grip_wanted());
         config_retry_counter++;
         if (config_retry_counter >= CONFIG_RETRY_INTERVAL) {
             config_retry_counter = 0;
@@ -77,7 +77,7 @@ static void vesc_task(void *pvParameters) {
             }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(50));
+        vTaskDelay(pdMS_TO_TICKS(CAN_POLL_MS));
     }
 }
 

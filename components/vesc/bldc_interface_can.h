@@ -13,6 +13,8 @@
 #include "driver/gpio.h"
 #include "datatypes.h"
 
+#define MAX_DETECTED_VESCS 4  // Maximum number of VESCs to track
+
 // CAN Packet IDs (from VESC firmware)
 typedef enum {
     CAN_PACKET_SET_DUTY = 0,
@@ -42,9 +44,12 @@ typedef enum {
 void bldc_interface_can_init(gpio_num_t tx_pin, gpio_num_t rx_pin);
 void bldc_interface_can_deinit(void);
 
-// Multi-frame commands that solicit data back from the VESC (poll requests)
+// Asks the VESCs for data, one question at a time. Call every CAN_POLL_MS.
+// speeds: also ask those whose STATUS is slow for their ERPM (traction, ABS).
+#define CAN_POLL_MS 10
+void bldc_interface_can_poll(bool speeds);
 void bldc_interface_can_get_values(void);
-void bldc_interface_can_get_mcconf_temp(void);
+void bldc_interface_can_get_mcconf_temp(void);  // goes out with the next poll
 void bldc_interface_can_send_command(uint8_t *data, uint16_t len);
 
 // Status message callbacks
@@ -63,11 +68,14 @@ int32_t bldc_interface_can_get_max_abs_erpm(void);          // Worst-case |ERPM|
 int32_t bldc_interface_can_get_signed_dominant_erpm(void);  // Signed ERPM of the largest-magnitude VESC
 int32_t bldc_interface_can_get_erpm_at(uint8_t index);      // ERPM for detected VESC slot [index]
 uint8_t bldc_interface_can_get_id_at(uint8_t index);        // VESC ID for detected slot [index]
+bool bldc_interface_can_get_fresh_erpm(uint8_t index, uint32_t max_age_ms, int32_t *erpm);  // false: none, or too old
 
 // Multi-VESC commands — addressed to every active VESC independently, never via CAN forwarding.
 // Both inputs are 0.0..1.0 fractions of each VESC's own configured |l_current_max| / |l_current_min|.
 void bldc_interface_can_set_current_rel_all(float current_rel);        // forward drive (0..1)
 void bldc_interface_can_set_current_brake_rel_all(float current_rel);  // regen brake (0..1)
+void bldc_interface_can_set_current_rel_at(uint8_t index, float current_rel);        // one VESC, by detected slot
+void bldc_interface_can_set_current_brake_rel_at(uint8_t index, float current_rel);  // ditto
 void bldc_interface_can_set_duty_all(float duty);                      // duty cycle (-1..1)
 // No per-VESC RPM/speed command: same ERPM on two VESCs isn't the same real
 // wheel speed (gearing/calibration differ), so each one's own closed loop
