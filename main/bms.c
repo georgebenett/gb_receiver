@@ -184,7 +184,7 @@ static void print_bms_values(uint8_t *data, size_t len) {
             break;
 
         case 0x03:  // Basic Info
-            if (len >= 34) {
+            if (data_len >= 8) {  // the frame grows by 2 per temperature sensor
                 stored_bms_values.total_voltage = (data[4] << 8 | data[5]) / 100.0f;
                 stored_bms_values.current = ((int16_t)(data[6] << 8 | data[7])) / 100.0f;
                 stored_bms_values.remaining_capacity = (data[8] << 8 | data[9]) / 100.0f;
