@@ -10,8 +10,8 @@ over BLE and drives a VESC over CAN, and reports VESC and JBD (Jiabaida)/Kaly
 BMS telemetry back to the remote.
 
 > **Safety:** this firmware moves a vehicle and is experimental. Test every
-> build with the wheels off the ground. When the BLE link drops without a
-> shutdown command from the remote, the failsafe brakes the board.
+> build with the wheels off the ground. When the BLE link drops the failsafe
+> brakes the board, unless the remote was switched off while it stood still.
 
 ## Features
 - Throttle/brake from the remote, with smart reverse, reverse lockout,

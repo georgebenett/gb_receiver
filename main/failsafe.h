@@ -24,6 +24,10 @@ failsafe_reason_t failsafe_last_reason(void);
 
 // Attempt to clear the failsafe.  Returns true only when:
 //   - All VESCs are responding, AND
-//   - Max |ERPM| across all VESCs is below the stopped threshold.
+//   - Max |ERPM| across all VESCs is below the stopped threshold, AND
+//   - The rider is not holding throttle (lever: the byte just received).
 // Intended to be called when a valid throttle packet is received.
-bool failsafe_try_clear(void);
+bool failsafe_try_clear(uint16_t lever);
+
+// Every motor essentially at rest.
+bool failsafe_board_stopped(void);

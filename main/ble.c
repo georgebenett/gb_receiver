@@ -822,9 +822,12 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_
                             spp_handle_table[SPP_IDX_SPP_STATUS_VAL],
                             sizeof(rsp), rsp, false);
                     } else if (cmd == GB_CMD_SHUTDOWN) {
-                        remote_shutdown_requested = true;
+                        // Rolling, the failsafe must still brake: the remote may
+                        // be switching off on a flat battery mid-ride.
+                        remote_shutdown_requested = failsafe_board_stopped();
                         throttle_reset_value();
-                        ESP_LOGI(GATTS_TABLE_TAG, "Remote powering off - suppressing failsafe on disconnect");
+                        ESP_LOGI(GATTS_TABLE_TAG, "Remote powering off - failsafe on disconnect %s",
+                                 remote_shutdown_requested ? "suppressed" : "stays armed, board is rolling");
                     } else if (cmd == GB_CMD_SET_SMART_REVERSE && p_data->write.len >= 2) {
                         throttle_set_smart_reverse(p_data->write.value[1] != 0);
                     } else if (cmd == GB_CMD_SET_NO_REVERSE && p_data->write.len >= 2) {

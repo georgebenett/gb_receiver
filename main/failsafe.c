@@ -2,6 +2,8 @@
 #include "failsafe.h"
 #include "bldc_interface_can.h"
 #include "led.h"
+#include "failsafe_brake.h"
+#include "throttle.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -23,9 +25,7 @@ static const char *TAG = "FAILSAFE";
 // The VESC applies brake current opposing actual rotation, so stopped motors
 // see zero current and reverse-spinning motors brake to rest naturally.
 // Brake force scales with the rider's own configured l_current_min limit.
-#define BRAKE_REL_START          0.0f
-#define BRAKE_REL_FINAL          0.3f    // tune toward 0.2 for softer, 0.6 for harder
-#define BRAKE_RAMP_DURATION_MS   10000   // reach full brake in 10 s
+// Ramp and limits: failsafe_brake.h.
 #define BRAKE_RAMP_STEP_MS       50
 
 // CAN fault is polled on this interval inside the failsafe task.
@@ -75,23 +75,14 @@ static void failsafe_task(void *pvParameters) {
         while (failsafe_active) {
             uint32_t elapsed_ms = (xTaskGetTickCount() * portTICK_PERIOD_MS) - ramp_start_ms;
 
-            // Release brake once everything is at rest; otherwise ramp brake current.
-            int32_t max_erpm = bldc_interface_can_get_max_abs_erpm();
-            float brake_rel;
-            if (max_erpm < ERPM_STOPPED_THRESHOLD) {
-                brake_rel = 0.0f;
-                if (!ramp_done) {
-                    ESP_LOGI(TAG, "All VESCs stopped — releasing brake");
-                    ramp_done = true;
-                }
-            } else {
-                float progress = (float)elapsed_ms / (float)BRAKE_RAMP_DURATION_MS;
-                if (progress > 1.0f) progress = 1.0f;
-                brake_rel = BRAKE_REL_START + (BRAKE_REL_FINAL - BRAKE_REL_START) * progress;
-                if (!ramp_done && elapsed_ms >= BRAKE_RAMP_DURATION_MS) {
-                    ESP_LOGI(TAG, "Brake ramp complete — holding at rel=%.2f", BRAKE_REL_FINAL);
-                    ramp_done = true;
-                }
+            // Release brake once everything is at rest; otherwise ramp brake
+            // current, or follow the rider if they brake harder.
+            bool stopped = failsafe_board_stopped();
+            float brake_rel = failsafe_brake(stopped, elapsed_ms, throttle_get_value());
+            if (!ramp_done && (stopped || elapsed_ms >= BRAKE_RAMP_DURATION_MS)) {
+                ESP_LOGI(TAG, "%s", stopped ? "All VESCs stopped — releasing brake"
+                                            : "Brake ramp complete — holding");
+                ramp_done = true;
             }
 
             // Apply regen brake to every active VESC. The VESC applies current
@@ -154,15 +145,17 @@ failsafe_reason_t failsafe_last_reason(void) {
     return last_reason;
 }
 
-bool failsafe_try_clear(void) {
+bool failsafe_board_stopped(void) {
+    return bldc_interface_can_get_max_abs_erpm() < ERPM_STOPPED_THRESHOLD;
+}
+
+bool failsafe_try_clear(uint16_t lever) {
     if (!failsafe_active) {
         return true;
     }
 
-    // Refuse to clear if any VESC is still moving
-    int32_t max_erpm = bldc_interface_can_get_max_abs_erpm();
-    if (max_erpm >= ERPM_STOPPED_THRESHOLD) {
-        ESP_LOGW(TAG, "Failsafe clear refused — vehicle still moving (ERPM=%"PRId32")", max_erpm);
+    // Refuse to clear while moving, or while the rider still holds throttle
+    if (!failsafe_may_clear(failsafe_board_stopped(), lever)) {
         return false;
     }
 

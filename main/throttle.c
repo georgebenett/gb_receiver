@@ -63,10 +63,13 @@ void throttle_update_value(uint16_t value)
     throttle_packet_received = true;
 
     if (failsafe_is_active()) {
-        if (failsafe_try_clear()) {
+        if (failsafe_try_clear(value)) {
             throttle_reset_timeout();  // prevent auto-reload timer from immediately re-triggering
         }
-        return;  // Discard the throttle value until failsafe is resolved
+        // Until the failsafe is resolved the rider may brake harder, never drive
+        atomic_store(&current_throttle_value,
+                     value < THROTTLE_NEUTRAL_VALUE ? value : (uint16_t)THROTTLE_NEUTRAL_VALUE);
+        return;
     }
 
     atomic_store(&current_throttle_value, value);
