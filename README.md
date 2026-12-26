@@ -17,11 +17,11 @@ BMS telemetry back to the remote.
 - Throttle/brake from the remote, with smart reverse, reverse lockout,
   assistive push, speed limit and ride-profile current caps (set from the remote)
 - VESC telemetry over CAN, JBD/Kaly BMS over UART, trip odometer
-- Wi-Fi setup page (SoftAP when no remote is connected) for pairing and updates
+- Pairing over USB with the configuration tool
 - Firmware updates from the remote over BLE (the remotes bundle this image)
 
 ## Pairing
-1. On the Wi-Fi setup page, scan for remotes (they advertise `GS-REM`) and add
+1. Over USB, with the configuration tool, scan for remotes (they advertise `GS-REM`) and add
    yours. The receiver then advertises only to remotes on that list.
 2. The remote bonds with the passkey `CONFIG_GB_BLE_PASSKEY` (same value on
    both sides; the default is public, so set your own for builds you ship).

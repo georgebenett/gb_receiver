@@ -68,10 +68,6 @@ bool ble_is_connected(void);
 bool ble_remote_shutting_down(void);  // remote announced its power-off, link not down yet
 void ble_reset_trip_distance(void);
 float ble_get_trip_km(void);
-// Request the BLE module to re-evaluate advertising state (used by the Wi-Fi
-// fallback when it starts / stops, so adv is paused while the AP is up).
-void ble_refresh_advertising(void);
-
 // Discover remotes by scanning for advertised name "GS-REM".
 // Returns false if a remote is connected (radio busy) or scan already running.
 bool ble_start_scan(void);
@@ -87,6 +83,3 @@ bool ble_get_connected_mac(uint8_t out[6]);
 bool ble_pair_remote(const uint8_t mac[6], uint8_t addr_type);
 // Returns false if the MAC is not in the paired list.
 bool ble_unpair_remote_by_mac(const uint8_t mac[6]);
-// The Wi-Fi /api/ota upload claims the spare OTA slot while it writes, so the
-// background pre-erase stays off it; releasing re-blanks what it left behind.
-void ble_ota_slot_hold(bool hold);

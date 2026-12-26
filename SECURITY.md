@@ -6,7 +6,7 @@ someone else drive, stop or confuse a board privately: *Security* tab →
 pairing, BLE or firmware-update flaws.
 
 Pairing model: the receiver advertises only to remotes on its allowlist
-(added from the Wi-Fi setup page) and only acts on writes from an encrypted
+(added over USB) and only acts on writes from an encrypted
 link (`ESP_GATT_PERM_WRITE_ENCRYPTED`). The static passkey is
 `CONFIG_GB_BLE_PASSKEY`; its default is public, so set your own for builds you
 ship, with the same value in the remotes. On link loss without a shutdown

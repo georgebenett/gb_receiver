@@ -39,7 +39,6 @@
 #include "datatypes.h"
 #include "bldc_interface_can.h"
 #include "aux_output.h"
-#include "wifi_ap.h"
 #include "esp_ota_ops.h"
 #include "freertos/semphr.h"
 #include "miniz.h"
@@ -110,9 +109,6 @@ static TaskHandle_t adv_task_handle = NULL;
 static ble_scan_entry_t scan_results[BLE_SCAN_MAX_RESULTS];
 static uint8_t scan_result_count = 0;
 static bool scan_active = false;
-
-// Brings up the SoftAP fallback after a stretch of no remote connection.
-static TimerHandle_t wifi_idle_timer = NULL;
 
 // adv_task notification bits — keep BLE stack calls off timer/GATT callbacks.
 #define ADV_TASK_NOTIFY_REFRESH_ADV      (1U << 0)
@@ -299,8 +295,6 @@ static void whitelist_sync(void)
 }
 
 // Advertise iff we have ≥1 paired remote and aren't already connected.
-// We let adv run alongside the Wi-Fi AP — the AP is dropped shortly after a
-// successful pair so the radio is free for the new BLE link to come up.
 static void apply_advertising_state(void)
 {
     esp_ble_gap_stop_advertising();
@@ -355,22 +349,6 @@ static void adv_task(void *pvParameters)
         }
     }
 }
-
-static void wifi_idle_timer_cb(TimerHandle_t t)
-{
-    if (!is_connected) {
-        wifi_ap_start();
-    }
-}
-
-static void wifi_idle_timer_kick(void)
-{
-    if (wifi_idle_timer == NULL) return;
-    xTimerStop(wifi_idle_timer, 0);
-    xTimerChangePeriod(wifi_idle_timer, pdMS_TO_TICKS(WIFI_AP_IDLE_TIMEOUT_MS), 0);
-    xTimerStart(wifi_idle_timer, 0);
-}
-
 
 static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
 {
@@ -477,7 +455,6 @@ static atomic_bool ota_erasing;
 static atomic_uint ota_epoch;  // bumped by every cancel, incl. disconnect
 static SemaphoreHandle_t slot_lock = NULL;  // the BEGIN erase vs the background one
 static TaskHandle_t ota_prep_handle = NULL;
-static bool slot_held = false;  // the Wi-Fi /api/ota upload owns the slot
 static tinfl_decompressor *inf = NULL;
 static uint8_t *inf_ring = NULL;
 static uint32_t inf_ring_pos = 0;
@@ -605,24 +582,13 @@ static void ota_prep_task(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(1000));
             }
             xSemaphoreTake(slot_lock, portMAX_DELAY);
-            busy = ota_erasing || ota_active || slot_held;
+            busy = ota_erasing || ota_active;
             if (!busy && !slot_blank(part, off, OTA_SECTOR)) {
                 esp_partition_erase_range(part, off, OTA_SECTOR);
             }
             xSemaphoreGive(slot_lock);
             vTaskDelay(pdMS_TO_TICKS(10));  // let throttle and CAN traffic through
         }
-    }
-}
-
-void ble_ota_slot_hold(bool hold)
-{
-    // Under the lock: an erase already under way finishes before we return.
-    xSemaphoreTake(slot_lock, portMAX_DELAY);
-    slot_held = hold;
-    xSemaphoreGive(slot_lock);
-    if (!hold) {
-        xTaskNotifyGive(ota_prep_handle);  // blank whatever a failed upload left
     }
 }
 
@@ -877,8 +843,6 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_
     	    throttle_start_timeout_monitor();
             bldc_interface_can_get_mcconf_temp(); // Fetch compact motor config for BLE telemetry
     	    memcpy(&spp_remote_bda,&p_data->connect.remote_bda,sizeof(esp_bd_addr_t));
-    	    if (wifi_idle_timer != NULL) xTimerStop(wifi_idle_timer, 0);
-    	    if (wifi_ap_is_running()) wifi_ap_stop();
     	    // Delete previous telemetry task if it leaked from a prior connection
     	    if (telemetry_task_handle != NULL) {
     	        vTaskDelete(telemetry_task_handle);
@@ -912,7 +876,6 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_
     	    if (adv_task_handle != NULL) {
     	        xTaskNotify(adv_task_handle, ADV_TASK_NOTIFY_REFRESH_ADV, eSetBits);
     	    }
-    	    wifi_idle_timer_kick();
     	    break;
     	case ESP_GATTS_OPEN_EVT:
     	    break;
@@ -1004,10 +967,6 @@ esp_err_t ble_spp_server_start(void)
     slot_lock = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(xTaskCreate(ota_prep_task, "ota_prep", 3072, NULL, 1, &ota_prep_handle) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     xTaskNotifyGive(ota_prep_handle);
-    wifi_idle_timer = xTimerCreate("wifi_idle",
-                                   pdMS_TO_TICKS(WIFI_AP_IDLE_TIMEOUT_MS),
-                                   pdFALSE, NULL, wifi_idle_timer_cb);
-    wifi_idle_timer_kick();
 
     ret = esp_ble_gatt_set_local_mtu(500);
     if (ret) {
@@ -1045,12 +1004,6 @@ bool ble_is_connected(void) {
 
 bool ble_remote_shutting_down(void) {
     return remote_shutdown_requested;
-}
-
-void ble_refresh_advertising(void) {
-    if (adv_task_handle != NULL) {
-        xTaskNotify(adv_task_handle, ADV_TASK_NOTIFY_REFRESH_ADV, eSetBits);
-    }
 }
 
 float ble_get_trip_km(void) {

@@ -17,7 +17,6 @@
 #include "bldc_interface_can.h"
 #include "aux_output.h"
 #include "usb_serial.h"
-#include "wifi_ap.h"
 
 static const char *TAG = "MAIN";
 
@@ -120,10 +119,6 @@ void app_main(void) {
     esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, ESP_PWR_LVL_P9);
     esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, ESP_PWR_LVL_P9);
     esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_SCAN, ESP_PWR_LVL_P9);
-
-    // Wi-Fi stack is initialized here so the SoftAP fallback can start quickly
-    // when the idle timer fires; the AP itself stays off until then.
-    wifi_ap_init();
 
     // Initialize CAN interface for VESC communication
     bldc_interface_can_init(CAN_TX_PIN, CAN_RX_PIN);
