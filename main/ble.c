@@ -33,6 +33,7 @@
 #include "esp_gatt_common_api.h"
 #include "throttle.h"
 #include "failsafe.h"
+#include "pair_gate.h"
 #include "led.h"
 #include "version.h"
 #include "bms.h"
@@ -80,6 +81,8 @@ static const uint8_t spp_adv_data[23] = {
     0x0F,0x09, 'G', 'S', '-', 'T', 'H', 'U', 'M', 'B', 0x00, 0x00, 0x00, 0x00, 0x00
 };
 
+#define ADV_NAME_AT 9  // where the name starts in spp_adv_data
+
 static uint16_t spp_mtu_size = 23;
 static uint16_t spp_conn_id = 0xffff;
 static esp_gatt_if_t spp_gatts_if = 0xff;
@@ -105,6 +108,10 @@ static esp_bd_addr_t spp_remote_bda = {0x0,};
 static ble_paired_entry_t paired_list[BLE_MAX_PAIRED_REMOTES];
 static uint8_t paired_count = 0;
 static TaskHandle_t adv_task_handle = NULL;
+
+#define GUEST_AUTH_MS 10000              // a stranger that never authenticates is dropped
+static _Atomic int64_t pair_until_us;    // GB_CMD_ALLOW_PAIRING: a new remote may join until then
+static atomic_bool guest;                // the connected remote is not on paired_list yet
 
 static ble_scan_entry_t scan_results[BLE_SCAN_MAX_RESULTS];
 static uint8_t scan_result_count = 0;
@@ -294,13 +301,18 @@ static void whitelist_sync(void)
     }
 }
 
-// Advertise iff we have ≥1 paired remote and aren't already connected.
+static bool pairing_open(void)
+{
+    return pair_gate_open(paired_count, BLE_MAX_PAIRED_REMOTES, esp_timer_get_time(), pair_until_us);
+}
+
+// Advertise unless connected: to paired remotes only, or to all while pairing is open.
 static void apply_advertising_state(void)
 {
     esp_ble_gap_stop_advertising();
     if (is_connected) return;
-    if (paired_count == 0) return;
-    spp_adv_params.adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_WLST;
+    spp_adv_params.adv_filter_policy = pairing_open() ? ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY
+                                                      : ADV_FILTER_ALLOW_SCAN_ANY_CON_WLST;
     esp_ble_gap_start_advertising(&spp_adv_params);
 }
 
@@ -311,6 +323,11 @@ static void adv_data_update(void)
     uint8_t d[sizeof(spp_adv_data) + 8];
     memcpy(d, spp_adv_data, sizeof(spp_adv_data));
     size_t n = sizeof(spp_adv_data);
+    if (pairing_open()) {
+        // Its own name: older remotes join any GS-THUMB that lets them in.
+        memset(&d[ADV_NAME_AT], 0, n - ADV_NAME_AT);
+        memcpy(&d[ADV_NAME_AT], GB_RECEIVER_OPEN_NAME, strlen(GB_RECEIVER_OPEN_NAME));
+    }
     // Heap, not stack: 1.4 KB, and the bond lookup's sscanf needs another 1.2 KB.
     esp_ble_bond_dev_t *bonds = malloc(CONFIG_BT_SMP_MAX_BONDS * sizeof(*bonds));
     int nb = CONFIG_BT_SMP_MAX_BONDS;
@@ -334,13 +351,21 @@ static void adv_task(void *pvParameters)
 {
     uint32_t notification = 0;
     while (1) {
-        if (xTaskNotifyWait(0, UINT32_MAX, &notification, portMAX_DELAY) != pdTRUE) {
-            continue;
+        int64_t left_ms = (pair_until_us - esp_timer_get_time()) / 1000;
+        TickType_t wait = guest         ? pdMS_TO_TICKS(GUEST_AUTH_MS)
+                          : left_ms > 0 ? pdMS_TO_TICKS(left_ms) + 1
+                                        : portMAX_DELAY;
+        if (xTaskNotifyWait(0, UINT32_MAX, &notification, wait) != pdTRUE) {
+            if (guest) {
+                esp_ble_gap_disconnect(spp_remote_bda);
+            }
+            notification = ADV_TASK_NOTIFY_REFRESH_ADV;  // the pairing time is over
         }
         // Filter-accept-list ops fail with HCI "Cmd Disallowed" while
         // advertising is using the list, so pause adv around the resync.
         if (notification & ADV_TASK_NOTIFY_RELOAD_PAIRED) {
             esp_ble_gap_stop_advertising();
+            paired_save_nvs();  // here: the Bluetooth task's stack is small
             vTaskDelay(pdMS_TO_TICKS(50));
             whitelist_sync();
             adv_data_update();
@@ -423,6 +448,16 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
             ESP_LOGI(GATTS_TABLE_TAG, "Authentication SUCCESS, addr_type: %d, auth_mode: %d",
                     param->ble_security.auth_cmpl.addr_type,
                     param->ble_security.auth_cmpl.auth_mode);
+            if (guest) {
+                if (!ble_pair_remote(param->ble_security.auth_cmpl.bd_addr,
+                                     param->ble_security.auth_cmpl.addr_type)) {
+                    esp_ble_gap_disconnect(param->ble_security.auth_cmpl.bd_addr);
+                    break;
+                }
+                guest = false;
+                pair_until_us = 0;  // one new remote per opening
+                ESP_LOGW(GATTS_TABLE_TAG, "New remote paired (%d of %d)", paired_count, BLE_MAX_PAIRED_REMOTES);
+            }
             is_authenticated = true;
         } else {
             ESP_LOGW(GATTS_TABLE_TAG, "Authentication FAILED, reason: 0x%x",
@@ -809,6 +844,16 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_
                         throttle_set_speed_limit(p_data->write.value[1]);
                     } else if (cmd == GB_CMD_SET_CURRENT_SCALE && p_data->write.len >= 2) {
                         throttle_set_current_scale(p_data->write.value[1]);
+                    } else if (cmd == GB_CMD_ALLOW_PAIRING) {
+                        uint8_t rsp[2] = {cmd, !failsafe_board_stopped() ? GB_PAIR_MOVING
+                                               : paired_count >= BLE_MAX_PAIRED_REMOTES ? GB_PAIR_FULL
+                                                                                       : GB_PAIR_OPEN};
+                        if (rsp[1] == GB_PAIR_OPEN) {
+                            pair_until_us = esp_timer_get_time() + GB_PAIR_WINDOW_S * 1000000LL;
+                        }
+                        esp_ble_gatts_send_indicate(spp_gatts_if, spp_conn_id,
+                            spp_handle_table[SPP_IDX_SPP_STATUS_VAL],
+                            sizeof(rsp), rsp, false);
                     } else if (cmd >= GB_CMD_OTA_BEGIN && cmd <= GB_CMD_OTA_END) {
                         ota_handle_cmd(p_data->write.value, p_data->write.len);
                     }
@@ -843,6 +888,14 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_
     	    throttle_start_timeout_monitor();
             bldc_interface_can_get_mcconf_temp(); // Fetch compact motor config for BLE telemetry
     	    memcpy(&spp_remote_bda,&p_data->connect.remote_bda,sizeof(esp_bd_addr_t));
+    	    guest = paired_find_index(spp_remote_bda) < 0;
+    	    if (!guest) {
+    	        pair_until_us = 0;  // a paired remote is back: pairing closes
+    	    } else if (pairing_open()) {
+    	        xTaskNotify(adv_task_handle, ADV_TASK_NOTIFY_REFRESH_ADV, eSetBits);  // starts GUEST_AUTH_MS
+    	    } else {
+    	        esp_ble_gap_disconnect(spp_remote_bda);
+    	    }
     	    // Delete previous telemetry task if it leaked from a prior connection
     	    if (telemetry_task_handle != NULL) {
     	        vTaskDelete(telemetry_task_handle);
@@ -860,7 +913,11 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_
     	    is_authenticated = false;  // Reset authentication on disconnect
     	    throttle_reset_value();
     	    throttle_stop_timeout_monitor();
-    	    if (remote_shutdown_requested) {
+    	    if (guest) {
+    	        guest = false;  // never had the throttle: no link to lose
+    	    } else if (esp_timer_get_time() < pair_until_us && failsafe_board_stopped()) {
+    	        ESP_LOGI(GATTS_TABLE_TAG, "Remote stepped aside for a new one - failsafe skipped");
+    	    } else if (remote_shutdown_requested) {
     	        remote_shutdown_requested = false;  // Intentional power-off, not a lost link
     	        ESP_LOGI(GATTS_TABLE_TAG, "Clean shutdown disconnect - failsafe skipped");
     	    } else {
@@ -963,7 +1020,7 @@ esp_err_t ble_spp_server_start(void)
     esp_ble_gap_register_callback(gap_event_handler);
     esp_ble_gatts_app_register(ESP_SPP_APP_ID);
 
-    ESP_ERROR_CHECK(xTaskCreate(adv_task, "ble_adv", 3072, NULL, 5, &adv_task_handle) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreate(adv_task, "ble_adv", 4096, NULL, 5, &adv_task_handle) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     slot_lock = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(xTaskCreate(ota_prep_task, "ota_prep", 3072, NULL, 1, &ota_prep_handle) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     xTaskNotifyGive(ota_prep_handle);
@@ -1062,7 +1119,6 @@ bool ble_pair_remote(const uint8_t mac[6], uint8_t addr_type) {
     memcpy(paired_list[paired_count].mac, mac, 6);
     paired_list[paired_count].addr_type = addr_type;
     paired_count++;
-    paired_save_nvs();
     if (adv_task_handle != NULL) {
         xTaskNotify(adv_task_handle, ADV_TASK_NOTIFY_RELOAD_PAIRED | ADV_TASK_NOTIFY_REFRESH_ADV, eSetBits);
     }
@@ -1078,7 +1134,6 @@ bool ble_unpair_remote_by_mac(const uint8_t mac[6]) {
     }
     paired_count--;
     memset(&paired_list[paired_count], 0, sizeof(ble_paired_entry_t));
-    paired_save_nvs();
     if (is_connected && memcmp(spp_remote_bda, mac, 6) == 0) {
         esp_ble_gap_disconnect(spp_remote_bda);
     }

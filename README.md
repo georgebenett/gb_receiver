@@ -17,12 +17,15 @@ BMS telemetry back to the remote.
 - Throttle/brake from the remote, with smart reverse, reverse lockout,
   assistive push, speed limit and ride-profile current caps (set from the remote)
 - VESC telemetry over CAN, JBD/Kaly BMS over UART, trip odometer
-- Pairing over USB with the configuration tool
+- Pairing from the remote, or over USB with the configuration tool
 - Firmware updates from the remote over BLE (the remotes bundle this image)
 
 ## Pairing
-1. Over USB, with the configuration tool, scan for remotes (they advertise `GS-REM`) and add
-   yours. The receiver then advertises only to remotes on that list.
+1. A receiver with no remote advertises as `GS-OPEN` and lists the first remote
+   that authenticates. From then on only listed remotes can connect (`GS-THUMB`).
+   A listed remote can let one more in with `GB_CMD_ALLOW_PAIRING`: for 60 s,
+   board standing still, up to four remotes. Lost the only remote? Remove it over
+   USB (`CMD_UNPAIR_REMOTE`, in the configuration tool) and pair the new one.
 2. The remote bonds with the passkey `CONFIG_GB_BLE_PASSKEY` (same value on
    both sides; the default is public, so set your own for builds you ship).
 3. Throttle and commands are accepted only over the encrypted link.

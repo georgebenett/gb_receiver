@@ -68,6 +68,7 @@ bool ble_is_connected(void);
 bool ble_remote_shutting_down(void);  // remote announced its power-off, link not down yet
 void ble_reset_trip_distance(void);
 float ble_get_trip_km(void);
+
 // Discover remotes by scanning for advertised name "GS-REM".
 // Returns false if a remote is connected (radio busy) or scan already running.
 bool ble_start_scan(void);

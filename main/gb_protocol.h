@@ -18,7 +18,9 @@
 #define GB_PROTOCOL_VERSION 1
 
 #define GB_RECEIVER_ADV_NAME "GS-THUMB" // receiver advert, remote connects
+#define GB_RECEIVER_OPEN_NAME "GS-OPEN" // same, while a new remote may join
 #define GB_REMOTE_ADV_NAME "GS-REM"     // remote pairing advert, receiver scans
+#define GB_PAIR_WINDOW_S 60             // GB_CMD_ALLOW_PAIRING stays open
 
 #define GB_UUID_SERVICE 0xABF0
 #define GB_UUID_THROTTLE 0xABF1  // remote -> receiver, gb_throttle_frame_t
@@ -40,7 +42,15 @@ typedef enum {
   GB_CMD_OTA_BEGIN = 0x0A, // [zlib_len u32, image_len u32] -> ERASING, then OK
   GB_CMD_OTA_DATA = 0x0B,  // [offset u32, zlib bytes...]
   GB_CMD_OTA_END = 0x0C,   // [] verify, switch slot, reboot; early, it aborts
+  GB_CMD_ALLOW_PAIRING = 0x0D, // [] -> status [0x0D, gb_pair_status_t]; the
+                               // sender then disconnects to free the receiver
 } gb_cmd_t;
+
+typedef enum {
+  GB_PAIR_OPEN = 0,
+  GB_PAIR_MOVING = 1, // wheels turning
+  GB_PAIR_FULL = 2,   // no room for another remote
+} gb_pair_status_t;
 
 // Every OTA reply is [cmd, gb_ota_status_t, next_offset u32] on status.
 typedef enum {
