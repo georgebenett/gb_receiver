@@ -27,5 +27,5 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           for t in test/test_*.c; do
-            cc -Wall -Wextra -Werror -fsanitize=address,undefined -o t "$t" -lm && ./t
+            cc -Wall -Wextra -Werror -fsanitize=address,undefined -Itest/stubs -o t "$t" -lm && ./t
           done

@@ -35,7 +35,7 @@ idf.py build
 ./bundle_to_remotes.sh   # copy the image and gb_protocol.h into ../gb_remote*
 ```
 
-Host tests: `for t in test/test_*.c; do cc -Wall -Wextra -o /tmp/t $t -lm && /tmp/t; done`
+Host tests: `for t in test/test_*.c; do cc -Wall -Wextra -Itest/stubs -o /tmp/t $t -lm && /tmp/t; done`
 
 `main/gb_protocol.h` defines the remote ↔ receiver protocol; this repository
 owns it and `bundle_to_remotes.sh` syncs it into the remotes.

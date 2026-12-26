@@ -27,13 +27,7 @@ static mc_temp_config_t stored_mc_temp_conf = {0};
 mc_temp_config_t* get_stored_mc_temp_config(void);
 
 static void bldc_values_received(mc_values *values) {
-    float last_good_v_in = stored_values.v_in;
-    stored_values = *values;
-    // A v_in at or below 1 V means the VESC did not report it in this frame —
-    // keep the last good reading so the UI doesn't flicker to zero.
-    if (values->v_in <= 1.0f) {
-        stored_values.v_in = last_good_v_in;
-    }
+    stored_values = *values;  // v_in 0: no VESC is answering
 }
 
 static void mcconf_temp_received(mc_temp_config_t *conf) {

@@ -23,6 +23,7 @@ static const char *TAG = "BLDC_CAN";
 // Configuration
 #define CAN_BAUD_RATE TWAI_TIMING_CONFIG_500KBITS()  // 500 kbps
 #define MAX_DETECTED_VESCS 4  // Maximum number of VESCs to track
+#define FAULT_HOLD_MS 3000
 #define VESC_DETECTION_TIMEOUT_MS 5000  // Consider VESC inactive after 5s without STATUS messages
 
 // CAN ID the receiver claims as sender, so VESC replies are addressed here.
@@ -473,9 +474,17 @@ uint8_t bldc_interface_can_get_id_at(uint8_t index) {
 
 // Wrapper functions for complex commands
 void bldc_interface_can_get_values(void) {
+    // One VESC per call, in turn: any of them can fault, and two long replies at
+    // once would mix in the receive buffer.
+    static uint8_t next;
     uint8_t cmd = COMM_GET_VALUES;
-    // Request values silently (no logging needed for normal operation)
-    bldc_interface_can_send_command(&cmd, 1);
+    for (int i = 0; i < num_detected_vescs; i++) {
+        const detected_vesc_t *v = &detected_vescs[next++ % num_detected_vescs];
+        if (v->active) {
+            send_command_to_id(v->id, &cmd, 1, 0);
+            return;
+        }
+    }
 }
 
 void bldc_interface_can_get_mcconf_temp(void) {
@@ -487,6 +496,19 @@ void bldc_interface_can_get_mcconf_temp(void) {
     uint8_t cmd = COMM_GET_MCCONF_TEMP;
     ESP_LOGI(TAG, "Requesting MC config from VESC ID=%d", vesc_id);
     bldc_interface_can_send_command(&cmd, 1);
+}
+
+// The VESC forgets a fault about half a second after it stops the motor, and the
+// remote hears from us once a second: hold it long enough to be seen.
+static void note_fault(uint8_t code) {
+    static uint32_t seen_ms;
+    uint32_t now_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    if (code != FAULT_CODE_NONE) {
+        accumulated_values.fault_code = (mc_fault_code)code;
+        seen_ms = now_ms;
+    } else if (now_ms - seen_ms > FAULT_HOLD_MS) {
+        accumulated_values.fault_code = FAULT_CODE_NONE;
+    }
 }
 
 static void process_response_packet(unsigned char *data, unsigned int len) {
@@ -512,11 +534,14 @@ static void process_response_packet(unsigned char *data, unsigned int len) {
         ind += 2; // duty_now
         ind += 4; // rpm
         float v_in = (float)buffer_get_int16(data, &ind) / 10.0f;
+        if (len > 52) {
+            note_fault(data[52]);
+        }
         if (v_in > 0.1f) {
             accumulated_values.v_in = v_in;
             status_5_received = true;
-            update_and_notify_values();
         }
+        update_and_notify_values();
     } break;
     case COMM_GET_MCCONF_TEMP: {
         if (len < 49) {
@@ -922,16 +947,21 @@ static void check_vesc_activity(void) {
 
                 // If primary VESC went inactive, try to find another active one
                 if (detected_vescs[i].id == primary_vesc_id) {
-                    primary_vesc_id = 0;  // Reset primary
+                    primary_vesc_detected = false;
                     for (int j = 0; j < num_detected_vescs; j++) {
-                        if (detected_vescs[j].active && detected_vescs[j].id != detected_vescs[i].id) {
+                        if (detected_vescs[j].active) {
                             primary_vesc_id = detected_vescs[j].id;
+                            primary_vesc_detected = true;
                             ESP_LOGI(TAG, "Switched primary VESC to ID=%d", primary_vesc_id);
                             break;
                         }
                     }
                     if (!primary_vesc_detected) {
+                        // The next one heard becomes primary. Until then nothing
+                        // is known: a frozen speed would keep adding distance.
                         ESP_LOGW(TAG, "No active VESC found");
+                        accumulated_values = (mc_values){0};
+                        update_and_notify_values();
                     }
                 }
             }
