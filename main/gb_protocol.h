@@ -127,9 +127,11 @@ typedef struct __attribute__((packed)) {
   uint8_t assist_decay;
   uint32_t uptime_s;
   uint8_t grip; // GB_GRIP_*; receivers before 4.0.0 stop short of it
+  uint16_t bms_balancing; // bit i: cell i + 1 is balancing
+  uint8_t bms_balance;    // 0 not tried, 1 was on, 2 switched on, 3 refused
 } gb_status_frame_t;
 
-_Static_assert(sizeof(gb_status_frame_t) == 12, "status frame is 12 bytes");
+_Static_assert(sizeof(gb_status_frame_t) == 15, "status frame is 15 bytes");
 
 static inline uint16_t gb_rd_u16(const uint8_t *p) {
   return (uint16_t)(p[0] | (uint16_t)p[1] << 8);

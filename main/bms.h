@@ -24,6 +24,8 @@ typedef struct {
     float remaining_capacity;
     float nominal_capacity;
     uint8_t num_cells;
+    uint16_t balancing;    // bit i: cell i + 1 is balancing
+    uint8_t balance_result; // bms_balance_result_t
     uint16_t cell_mv[16];  // as the BMS reports them; a float round trip lost 1 mV
 } bms_values_t;
 

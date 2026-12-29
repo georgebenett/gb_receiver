@@ -1226,7 +1226,7 @@ static void trip_nvs_save(void) {
     nvs_close(nvs_handle);
 }
 
-/* 11 bytes on the status characteristic:
+/* gb_status_frame_t on the status characteristic:
  *   0 0x08   1 flags: smart_rev | no_rev<<1 | assist<<2 | failsafe<<3 | bms<<4
  *   2 vesc fault code   3 failsafe reason   4 speed limit   5 assist strength%
  *   6 assist decay      7-10 uptime s (u32)
@@ -1245,6 +1245,8 @@ static void send_status_frame(void) {
         .assist_decay = set[3],
         .uptime_s = (uint32_t)(esp_timer_get_time() / 1000000),
         .grip = set[4],
+        .bms_balancing = get_stored_bms_values()->balancing,
+        .bms_balance = get_stored_bms_values()->balance_result,
     };
     esp_ble_gatts_send_indicate(spp_gatts_if, spp_conn_id,
         spp_handle_table[SPP_IDX_SPP_STATUS_VAL], sizeof(f), (uint8_t *)&f, false);

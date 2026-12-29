@@ -5,6 +5,9 @@
 #include "stdbool.h"
 #include "esp_log.h"
 #include "hw_config.h"
+#include "bms_balance.h"
+#include "failsafe.h"
+#include "bldc_interface_can.h"
 
 static const char *TAG = BMS_TAG;
 static bms_values_t stored_bms_values = {0};
@@ -34,7 +37,7 @@ static bool is_valid_bms_response(const uint8_t *data, size_t len) {
     if (data[0] != START_BYTE || data[len - 1] != STOP_BYTE) return false;
     // A request (DD A5 ...) is our own frame read back: TX is reaching RX.
     // It is a well-formed frame, so without this it passes for a BMS.
-    if (data[1] == 0xA5) return false;
+    if (data[1] == 0xA5 || data[1] == 0x5A) return false;
     uint8_t data_len = data[3];
     if (len < (size_t)(4 + data_len + 3)) return false;  // status, cmd, len, payload, chk_hi, chk_lo, stop
     uint16_t expected = bms_checksum(&data[2], (size_t)data_len + 2);
@@ -189,6 +192,7 @@ static void print_bms_values(uint8_t *data, size_t len) {
                 stored_bms_values.current = ((int16_t)(data[6] << 8 | data[7])) / 100.0f;
                 stored_bms_values.remaining_capacity = (data[8] << 8 | data[9]) / 100.0f;
                 stored_bms_values.nominal_capacity = (data[10] << 8 | data[11]) / 100.0f;
+                stored_bms_values.balancing = bms_balancing_cells(data, data_len);
             }
             break;
 
@@ -198,7 +202,40 @@ static void print_bms_values(uint8_t *data, size_t len) {
     }
 }
 
+static bool bms_register(bool write, uint8_t reg, uint16_t *value) {
+    uint8_t out[2] = {*value >> 8, *value & 0xFF};
+    uint8_t response[BMS_RESPONSE_BUF];
+    size_t len;
+    vTaskDelay(pdMS_TO_TICKS(50));
+    if (send_command(write ? 0x5A : 0xA5, reg, out, write ? 2 : 0, response, &len) != ESP_OK ||
+        !is_valid_bms_response(response, len) || response[1] != reg || response[2] != 0) {
+        return false;
+    }
+    if (!write) {
+        if (response[3] != 2) return false;
+        *value = response[4] << 8 | response[5];
+    }
+    return true;
+}
+
+#define BALANCE_TRIES 3
+
+/** Once per connected BMS, at standstill; no VESC heard yet is not standstill. */
+static void balance_once(uint8_t *tries_left) {
+    if (*tries_left == 0 || bldc_interface_can_get_detected_vesc_count() == 0 ||
+        !failsafe_board_stopped()) return;
+    bms_balance_result_t result = bms_balance_enable(bms_register);
+    stored_bms_values.balance_result = result;
+    if (result != BMS_BALANCE_FAILED) {
+        *tries_left = 0;
+        ESP_LOGI(TAG, "Cell balancing %s", result == BMS_BALANCE_WAS_ON ? "was already on" : "switched on");
+    } else if (--*tries_left == 0) {
+        ESP_LOGW(TAG, "BMS did not accept the balancing command");
+    }
+}
+
 static void bms_read_task(void *pvParameters) {
+    uint8_t balance_tries = BALANCE_TRIES;
     uint8_t response[BMS_RESPONSE_BUF];
     size_t response_len;
     uint8_t consecutive_failures = 0;
@@ -231,6 +268,7 @@ static void bms_read_task(void *pvParameters) {
                 if (is_connected) {
                     ESP_LOGW(TAG, "BMS disconnected");
                     is_connected = false;
+                    balance_tries = BALANCE_TRIES;
                     memset(&stored_bms_values, 0, sizeof(bms_values_t));
                 }
                 // Try the other pin order next: a BMS that was asleep at the
@@ -251,6 +289,8 @@ static void bms_read_task(void *pvParameters) {
                     ESP_LOGW(TAG, "Cell voltages: invalid frame (checksum/length mismatch)");
                 }
             }
+
+            if (basic_ok) balance_once(&balance_tries);
 
             // Keeps the poll cadence unchanged now that the (unparsed) version
             // read that used to sit here is gone. The BMS is a 9600-baud device;
